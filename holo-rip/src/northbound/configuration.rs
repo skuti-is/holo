@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 //
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -21,7 +21,9 @@ use crate::debug::{Debug, InterfaceInactiveReason};
 use crate::ibus;
 use crate::instance::Instance;
 use crate::interface::{Interface, InterfaceIndex, SplitHorizon};
-use crate::northbound::yang_gen::config::{self, ConfigChange, InterfaceChange, InterfaceEntryChange, InterfaceNeighborChange, TraceOptionsFlagChange, TraceOptionsFlagEntryChange};
+use crate::northbound::yang_gen::config::{
+    self, ConfigChange, InterfaceChange, InterfaceEntryChange, InterfaceNeighborChange, RedistributeChange, RedistributeEntryChange, RedistributeKernelChange, TraceOptionsFlagChange, TraceOptionsFlagEntryChange,
+};
 use crate::northbound::yang_gen::rip;
 use crate::northbound::yang_gen::routing::control_plane_protocols::control_plane_protocol;
 use crate::route::{Metric, RouteFlags};
@@ -41,6 +43,17 @@ pub enum Event {
     LeaveMulticast(InterfaceIndex),
     ReinstallRoutes,
     ResetUpdateInterval,
+    RedistributeAdd(Protocol),
+    RedistributeKernelAdd(String),
+    RedistributeKernelDelete(String),
+    RedistributeDelete(Protocol),
+    RedistributeUpdate(Protocol),
+}
+
+// Per-protocol redistribution settings.
+#[derive(Clone, Copy, Debug)]
+pub struct RedistributeCfg {
+    pub metric: u8,
 }
 
 // ===== configuration structs =====
@@ -53,6 +66,9 @@ pub struct InstanceCfg {
     pub update_interval: Duration,
     pub invalid_interval: Duration,
     pub flush_interval: Duration,
+    pub redistribution: BTreeMap<Protocol, RedistributeCfg>,
+    // Kernel-table RIBs configured as direct redistribution sources.
+    pub redistribution_kernel: std::collections::BTreeSet<String>,
     pub trace_opts: TraceOptions,
 }
 
@@ -116,8 +132,46 @@ where
         ConfigChange::TraceOptionsFlag(keys, change) => {
             apply_trace_options(instance, keys.name, change)?;
         }
+        ConfigChange::Redistribute(keys, change) => {
+            apply_redistribute(instance, keys.r#type, change, event_queue)?;
+        }
+        ConfigChange::RedistributeKernel(keys, change) => {
+            apply_redistribute_kernel(instance, keys.rib, change, event_queue)?;
+        }
         ConfigChange::Interface(keys, change) => {
             apply_interface(instance, keys.interface, change, event_queue)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn apply_redistribute<V>(instance: &mut Instance<V>, protocol: Protocol, change: RedistributeChange, event_queue: &mut BTreeSet<Event>) -> Result<(), ApplyError>
+where
+    V: Version,
+{
+    match change {
+        RedistributeChange::Create => {
+            instance.config.redistribution.insert(
+                protocol,
+                RedistributeCfg {
+                    metric: 1,
+                },
+            );
+            event_queue.insert(Event::RedistributeAdd(protocol));
+        }
+        RedistributeChange::Delete => {
+            instance.config.redistribution.remove(&protocol);
+            event_queue.insert(Event::RedistributeDelete(protocol));
+        }
+        RedistributeChange::Entry(entry_change) => {
+            let cfg = instance.config.redistribution.get_mut(&protocol).ok_or(ApplyError::EntryNotFound)?;
+            match entry_change {
+                RedistributeEntryChange::Metric(metric) => {
+                    cfg.metric = metric;
+                    event_queue.insert(Event::RedistributeUpdate(protocol));
+                }
+            }
         }
     }
 
@@ -242,6 +296,26 @@ where
     Ok(())
 }
 
+// Applies a redistribute-kernel entry: a RIB-scoped direct source.
+fn apply_redistribute_kernel<V>(instance: &mut Instance<V>, rib: String, change: RedistributeKernelChange, event_queue: &mut BTreeSet<Event>) -> Result<(), ApplyError>
+where
+    V: Version,
+{
+    match change {
+        RedistributeKernelChange::Create => {
+            if instance.config.redistribution_kernel.insert(rib.clone()) {
+                event_queue.insert(Event::RedistributeKernelAdd(rib));
+            }
+        }
+        RedistributeKernelChange::Delete => {
+            if instance.config.redistribution_kernel.remove(&rib) {
+                event_queue.insert(Event::RedistributeKernelDelete(rib));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn process_event<V>(instance: &mut Instance<V>, event: Event)
 where
     V: Version,
@@ -357,6 +431,24 @@ where
 
             instance.state.update_interval_task.reset(Some(instance.config.update_interval));
         }
+        Event::RedistributeKernelAdd(rib) => {
+            instance.tx.ibus.route_redistribute_rib_sub(Protocol::KERNEL, Some(V::ADDRESS_FAMILY), Some(rib));
+        }
+        Event::RedistributeKernelDelete(rib) => {
+            // The routing master sweeps this RIB's routes back as
+            // withdrawals; other kernel RIBs stay untouched.
+            instance.tx.ibus.route_redistribute_rib_unsub(Protocol::KERNEL, Some(V::ADDRESS_FAMILY), Some(rib));
+        }
+        Event::RedistributeAdd(protocol) => {
+            instance.tx.ibus.route_redistribute_sub(protocol, Some(V::ADDRESS_FAMILY));
+        }
+        Event::RedistributeDelete(protocol) => {
+            instance.tx.ibus.route_redistribute_unsub(protocol, Some(V::ADDRESS_FAMILY));
+            ibus::rx::redistribute_delete_protocol(instance, protocol);
+        }
+        Event::RedistributeUpdate(protocol) => {
+            ibus::rx::redistribute_update_protocol(instance, protocol);
+        }
     }
 }
 
@@ -399,6 +491,8 @@ impl Default for InstanceCfg {
             update_interval,
             invalid_interval,
             flush_interval,
+            redistribution: Default::default(),
+            redistribution_kernel: Default::default(),
             trace_opts: Default::default(),
         }
     }
@@ -452,6 +546,19 @@ pub fn validate(config: &DataTree<'static>) -> Result<(), ValidationError> {
                 return Err(ValidationError::new(&dnode, message));
             }
             _ => (),
+        }
+    }
+
+    // A plain `redistribute kernel` entry and RIB-scoped
+    // `redistribute-kernel` entries are mutually exclusive per instance:
+    // route notifications carry no RIB identity, so deleting one mode
+    // could only over-flush the other's routes.
+    for dnode in config.iter_path(rip::PATH) {
+        let has_plain_kernel = dnode.iter_path(rip::redistribute::r#type::PATH).any(|dnode| dnode.get_string() == "holo-routing:kernel");
+        let has_rib_scoped = dnode.iter_path(rip::redistribute_kernel::PATH).next().is_some();
+        if has_plain_kernel && has_rib_scoped {
+            let message = "redistribute kernel and redistribute-kernel are mutually exclusive";
+            return Err(ValidationError::new(&dnode, message));
         }
     }
 
