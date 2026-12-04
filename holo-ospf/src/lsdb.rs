@@ -5,7 +5,7 @@
 //
 
 use std::cmp::Ordering;
-use std::collections::{btree_map, hash_map};
+use std::collections::{BTreeMap, BTreeSet, btree_map, hash_map};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,6 +14,9 @@ use bitflags::bitflags;
 use chrono::Utc;
 use derive_new::new;
 use holo_utils::bier::BierCfgEvent;
+use holo_utils::ip::IpNetworkKind;
+use holo_utils::protocol::Protocol;
+use holo_utils::southbound::{RouteKeyMsg, RouteMsg};
 use holo_utils::sr::SrCfgEvent;
 use holo_utils::task::TimeoutTask;
 use serde::{Deserialize, Serialize};
@@ -27,9 +30,10 @@ use crate::collections::{
 use crate::debug::{Debug, LsaFlushReason};
 use crate::error::Error;
 use crate::flood::flood;
-use crate::instance::{InstanceArenas, InstanceUpView};
+use crate::instance::{Instance, InstanceArenas, InstanceUpView};
 use crate::interface::{Interface, InterfaceType};
 use crate::neighbor::nsm;
+use crate::northbound::configuration::RedistributeCfg;
 use crate::packet::lsa::{
     Lsa, LsaBodyVersion, LsaHdrVersion, LsaKey, LsaTypeVersion,
 };
@@ -112,6 +116,9 @@ pub enum LsaOriginateEvent {
         iface_id: InterfaceId,
     },
     VirtualLinkChange,
+    VirtualLinkAddDel {
+        transit_area_id: Ipv4Addr,
+    },
     LinkLsaRcvd {
         area_id: AreaId,
         iface_id: InterfaceId,
@@ -121,6 +128,7 @@ pub enum LsaOriginateEvent {
         lse_id: LsaEntryId,
     },
     StubRouterChange,
+    RedistributionChange,
     SrEnableChange,
     SrCfgChange {
         change: SrCfgEvent,
@@ -211,6 +219,24 @@ pub trait LsdbVersion<V: Version> {
         summary: &SummaryRtr<V>,
     ) -> u32;
 
+    // Originate a self-originated AS-external LSA for a redistributed
+    // route, allocating or reusing an LSA-ID for the prefix.
+    fn lsa_orig_external(
+        instance: &mut InstanceUpView<'_, V>,
+        arenas: &InstanceArenas<V>,
+        prefix: V::IpNetwork,
+        protocol: Protocol,
+        cfg: &RedistributeCfg,
+        distance: u32,
+    );
+
+    // Flush the self-originated AS-external LSA for a prefix, if any.
+    fn lsa_flush_external(
+        instance: &mut InstanceUpView<'_, V>,
+        arenas: &InstanceArenas<V>,
+        prefix: V::IpNetwork,
+    );
+
     // Return the LSDB index corresponding to the provided LSA type.
     fn lsdb_get_by_lsa_type(
         iface_idx: InterfaceIndex,
@@ -226,6 +252,151 @@ pub trait LsdbVersion<V: Version> {
         lsdb_id: LsdbId,
         lsa: &Lsa<V>,
     );
+}
+
+// ===== route redistribution entry points =====
+
+// Resolve the redistribution config for a route's source protocol.
+// Kernel-sourced routes are additionally gated by the RIB-scoped
+// entries: notifications from the routing master carry no RIB identity,
+// so any `redistribute-kernel` entry admits kernel routes with default
+// parameters. Shared by the route path and the OSPFv2 re-key path.
+pub(crate) fn redistribute_cfg(
+    redistribution: &BTreeMap<Protocol, RedistributeCfg>,
+    redistribution_kernel: &BTreeSet<String>,
+    protocol: Protocol,
+) -> Option<RedistributeCfg> {
+    redistribution.get(&protocol).cloned().or_else(|| {
+        (protocol == Protocol::KERNEL && !redistribution_kernel.is_empty())
+            .then(RedistributeCfg::default)
+    })
+}
+
+// A redistributed route was added (or updated) in the default RIB:
+// originate (or reoriginate) the corresponding AS-external LSA.
+pub(crate) fn redistribute_add<V>(instance: &mut Instance<V>, msg: RouteMsg)
+where
+    V: Version,
+{
+    // Ignore prefixes that don't match the instance address-family.
+    let Some(prefix) = V::IpNetwork::get(msg.prefix) else {
+        return;
+    };
+    // Ignore routes whose source protocol is not being redistributed.
+    // Kernel-sourced routes additionally pass when any kernel-table RIB
+    // is configured as a direct source (they carry no RIB identity).
+    let Some(cfg) = redistribute_cfg(
+        &instance.config.redistribution,
+        &instance.config.redistribution_kernel,
+        msg.protocol,
+    ) else {
+        return;
+    };
+    let Some((mut up_view, arenas)) = instance.as_up() else {
+        return;
+    };
+    // A prefix already originated from another source protocol keeps the
+    // more preferred (lower administrative distance) source: only a
+    // strictly better route replaces the existing external LSA, equal
+    // distance is first-wins.
+    if let Some((src, _, dist)) = up_view.state.external_lsas.get(&prefix)
+        && *src != msg.protocol
+        && *dist <= msg.distance
+    {
+        return;
+    }
+    V::lsa_orig_external(
+        &mut up_view,
+        arenas,
+        prefix,
+        msg.protocol,
+        &cfg,
+        msg.distance,
+    );
+}
+
+// A redistributed route was withdrawn from the default RIB: flush the
+// corresponding self-originated AS-external LSA, if any.
+pub(crate) fn redistribute_del<V>(instance: &mut Instance<V>, msg: RouteKeyMsg)
+where
+    V: Version,
+{
+    let Some(prefix) = V::IpNetwork::get(msg.prefix) else {
+        return;
+    };
+    let Some((mut up_view, arenas)) = instance.as_up() else {
+        return;
+    };
+    // Flush only when the withdrawal comes from the protocol that
+    // actually owns the originated LSA: a KERNEL withdrawal must not
+    // tear down a STATIC external LSA for the same prefix (and vice
+    // versa).
+    let owned = up_view
+        .state
+        .external_lsas
+        .get(&prefix)
+        .is_some_and(|(src, _, _)| *src == msg.protocol);
+    if !owned {
+        return;
+    }
+    V::lsa_flush_external(&mut up_view, arenas, prefix);
+}
+
+// Redistribution for a protocol was removed: flush all external LSAs
+// originated from that protocol.
+pub(crate) fn redistribute_delete_protocol<V>(
+    instance: &mut Instance<V>,
+    protocol: Protocol,
+) where
+    V: Version,
+{
+    let Some((mut up_view, arenas)) = instance.as_up() else {
+        return;
+    };
+    let prefixes: Vec<V::IpNetwork> = up_view
+        .state
+        .external_lsas
+        .iter()
+        .filter(|(_, (source, _, _))| *source == protocol)
+        .map(|(prefix, _)| *prefix)
+        .collect();
+    for prefix in prefixes {
+        V::lsa_flush_external(&mut up_view, arenas, prefix);
+    }
+}
+
+// Redistribution parameters changed: reoriginate the external LSAs of
+// the affected protocol with the new metric / metric-type.
+pub(crate) fn redistribute_update_protocol<V>(
+    instance: &mut Instance<V>,
+    protocol: Protocol,
+) where
+    V: Version,
+{
+    let Some(cfg) = instance.config.redistribution.get(&protocol).cloned()
+    else {
+        return;
+    };
+    let Some((mut up_view, arenas)) = instance.as_up() else {
+        return;
+    };
+    let prefixes: Vec<(V::IpNetwork, u32)> = up_view
+        .state
+        .external_lsas
+        .iter()
+        .filter(|(_, (source, _, _))| *source == protocol)
+        .map(|(prefix, (_, _, distance))| (*prefix, *distance))
+        .collect();
+    for (prefix, distance) in prefixes {
+        V::lsa_orig_external(
+            &mut up_view,
+            arenas,
+            prefix,
+            protocol,
+            &cfg,
+            distance,
+        );
+    }
 }
 
 // ===== impl LsaEntry =====
@@ -890,4 +1061,40 @@ where
                 .next()
                 .is_some_and(|nbr| nbr.state == nsm::State::Full)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redistribute_cfg_kernel_rib_fallback() {
+        let mut plain = BTreeMap::new();
+        let mut ribs = BTreeSet::new();
+
+        // Nothing configured: nothing passes.
+        assert!(redistribute_cfg(&plain, &ribs, Protocol::KERNEL).is_none());
+        assert!(redistribute_cfg(&plain, &ribs, Protocol::STATIC).is_none());
+
+        // A RIB-scoped entry admits kernel routes with default
+        // parameters, and nothing else.
+        ribs.insert("tailscale-v6".to_string());
+        assert!(redistribute_cfg(&plain, &ribs, Protocol::KERNEL).is_some());
+        assert!(redistribute_cfg(&plain, &ribs, Protocol::STATIC).is_none());
+
+        // A plain entry wins: its own config is returned.
+        plain.insert(
+            Protocol::STATIC,
+            RedistributeCfg {
+                metric: 7,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            redistribute_cfg(&plain, &ribs, Protocol::STATIC)
+                .unwrap()
+                .metric,
+            7
+        );
+    }
 }

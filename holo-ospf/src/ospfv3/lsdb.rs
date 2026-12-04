@@ -12,6 +12,7 @@ use holo_utils::bier::{
 };
 use holo_utils::ip::{AddressFamily, IpAddrKind, IpNetworkKind};
 use holo_utils::mpls::Label;
+use holo_utils::protocol::Protocol;
 use holo_utils::sr::{PrefixSidAlgo, Sid, SidLastHopBehavior, SrCfgEvent};
 use ipnetwork::IpNetwork;
 use itertools::Itertools;
@@ -28,18 +29,20 @@ use crate::instance::{InstanceArenas, InstanceUpView};
 use crate::interface::{Interface, InterfaceType, ism};
 use crate::lsdb::{self, LsaOriginateEvent, LsdbVersion, MAX_LINK_METRIC};
 use crate::neighbor::nsm;
+use crate::northbound::configuration::{ExternalMetricType, RedistributeCfg};
 use crate::ospfv3::packet::iana::{
     LsaFunctionCode, LsaRouterFlags, LsaRouterLinkType, Options, PrefixOptions,
 };
 use crate::ospfv3::packet::lsa::{
-    LsaBody, LsaHdr, LsaInterAreaPrefix, LsaInterAreaRouter,
-    LsaIntraAreaPrefix, LsaIntraAreaPrefixEntry, LsaLink, LsaLinkLocalAddr,
-    LsaLinkPrefix, LsaNetwork, LsaRouter, LsaRouterInfo, LsaRouterLink,
-    LsaScopeCode, LsaType, PrefixSid, kind,
+    LsaAsExternal, LsaAsExternalFlags, LsaBody, LsaHdr, LsaInterAreaPrefix,
+    LsaInterAreaRouter, LsaIntraAreaPrefix, LsaIntraAreaPrefixEntry, LsaLink,
+    LsaLinkLocalAddr, LsaLinkPrefix, LsaNetwork, LsaRouter, LsaRouterInfo,
+    LsaRouterLink, LsaScopeCode, LsaType, PrefixSid, kind,
 };
 use crate::packet::iana::RouterInfoCaps;
 use crate::packet::lsa::{
-    Lsa, LsaHdrVersion, LsaKey, LsaScope, LsaTypeVersion, PrefixSidVersion,
+    Lsa, LsaHdrVersion, LsaKey, LsaKind, LsaScope, LsaTypeVersion,
+    PrefixSidVersion,
 };
 use crate::packet::tlv::{
     BierEncapSubStlv, BierStlv, DynamicHostnameTlv, NodeAdminTagTlv,
@@ -51,7 +54,119 @@ use crate::version::Ospfv3;
 
 // ===== impl Ospfv3 =====
 
+// Allocates a Link State ID for a new AS-external LSA, skipping any ID
+// already claimed by a different prefix. The counter restarts with the
+// process, so after a restart a changed prefix set could otherwise hand
+// an in-use ID to a different prefix while old LSAs still linger in the
+// network. IDs may therefore change across process restarts (graceful
+// stops flush self-originated LSAs first, so no stale copies remain).
+fn next_external_lsa_id(
+    external_lsas: &BTreeMap<IpNetwork, (Protocol, Ipv4Addr, u32)>,
+    next: &mut u32,
+) -> Ipv4Addr {
+    let taken: std::collections::BTreeSet<Ipv4Addr> =
+        external_lsas.values().map(|(_, id, _)| *id).collect();
+    loop {
+        let candidate = Ipv4Addr::from(*next);
+        *next = next.wrapping_add(1);
+        // 0.0.0.0 is reserved for the default route (RFC 5340
+        // section A.4.1); never hand it out from the counter.
+        if candidate != Ipv4Addr::UNSPECIFIED && !taken.contains(&candidate) {
+            return candidate;
+        }
+    }
+}
+
 impl LsdbVersion<Self> for Ospfv3 {
+    fn lsa_orig_external(
+        instance: &mut InstanceUpView<'_, Self>,
+        arenas: &InstanceArenas<Self>,
+        prefix: IpNetwork,
+        protocol: Protocol,
+        cfg: &RedistributeCfg,
+        distance: u32,
+    ) {
+        // RFC 5340: an ASBR attached only to stub/NSSA areas must not
+        // originate AS-external LSAs.
+        if !arenas
+            .areas
+            .iter()
+            .any(|area| area.config.area_type == AreaType::Normal)
+        {
+            return;
+        }
+
+        // Reuse the LSA-ID already allocated for this prefix, if any,
+        // so that reorigination increments the sequence number of the
+        // existing LSA instead of creating a second one.
+        let lsa_id = match instance.state.external_lsas.get(&prefix) {
+            Some((_, lsa_id, _)) => *lsa_id,
+            None => next_external_lsa_id(
+                &instance.state.external_lsas,
+                &mut instance.state.external_lsa_id_next,
+            ),
+        };
+
+        let mut flags = LsaAsExternalFlags::empty();
+        match cfg.metric_type {
+            ExternalMetricType::Type1 => {}
+            ExternalMetricType::Type2 => flags |= LsaAsExternalFlags::E,
+        }
+
+        let lsa_body = LsaBody::AsExternal(LsaAsExternal {
+            extended: instance.config.extended_lsa,
+            flags,
+            metric: cfg.metric,
+            prefix_options: Default::default(),
+            prefix,
+            fwd_addr: None,
+            tag: None,
+            ref_lsa_type: None,
+            ref_lsa_id: None,
+            prefix_sids: Default::default(),
+            unknown_tlvs: Default::default(),
+            unknown_stlvs: Default::default(),
+        });
+
+        instance.tx.protocol_input.lsa_orig_check(
+            LsdbId::As,
+            None,
+            lsa_id,
+            lsa_body,
+        );
+        instance
+            .state
+            .external_lsas
+            .insert(prefix, (protocol, lsa_id, distance));
+    }
+
+    fn lsa_flush_external(
+        instance: &mut InstanceUpView<'_, Self>,
+        arenas: &InstanceArenas<Self>,
+        prefix: IpNetwork,
+    ) {
+        let Some((_, lsa_id, _)) = instance.state.external_lsas.remove(&prefix)
+        else {
+            return;
+        };
+        let lsa_type =
+            kind::AsExternal(instance.config.extended_lsa).lsa_type();
+        let adv_rtr = instance.state.router_id;
+        let found = instance
+            .state
+            .lsdb
+            .iter_by_type_advrtr(&arenas.lsa_entries, lsa_type, adv_rtr)
+            .find(|(_, lse)| lse.data.hdr.lsa_id() == lsa_id)
+            .map(|(_, lse)| lse.id);
+        if let Some(lse_id) = found {
+            instance.tx.protocol_input.lsa_flush(
+                LsdbId::As,
+                lse_id,
+                LsaFlushReason::RedistributionRemoved,
+            );
+        }
+    }
+
     fn lsa_type_is_valid(
         area_type: Option<AreaType>,
         if_type: Option<InterfaceType>,
@@ -249,6 +364,16 @@ impl LsdbVersion<Self> for Ospfv3 {
                     lsa_orig_router(backbone, instance, arenas);
                 }
             }
+            LsaOriginateEvent::VirtualLinkAddDel { transit_area_id } => {
+                // (Re)originate Intra-area-prefix-LSA(s) in the transit area,
+                // since they carry the global address used as the virtual
+                // link's neighbor address by the other endpoint.
+                if let Some((_, transit_area)) =
+                    arenas.areas.get_by_area_id(transit_area_id)
+                {
+                    lsa_orig_intra_area_prefix(transit_area, instance, arenas);
+                }
+            }
             LsaOriginateEvent::LinkLsaRcvd { area_id, iface_id } => {
                 let (_, area) = arenas.areas.get_by_id(area_id)?;
                 let (_, iface) =
@@ -275,6 +400,13 @@ impl LsdbVersion<Self> for Ospfv3 {
             }
             LsaOriginateEvent::StubRouterChange => {
                 // (Re)originate Router-LSA(s) in all areas.
+                for area in arenas.areas.iter() {
+                    lsa_orig_router(area, instance, arenas);
+                }
+            }
+            LsaOriginateEvent::RedistributionChange => {
+                // (Re)originate Router-LSA(s) in all areas: the E
+                // (ASBR) bit depends on the redistribution config.
                 for area in arenas.areas.iter() {
                     lsa_orig_router(area, instance, arenas);
                 }
@@ -500,6 +632,15 @@ fn lsa_orig_router(
 
     // Router-LSA's flags.
     let mut flags = LsaRouterFlags::empty();
+    if !(instance.config.redistribution.is_empty()
+        && instance.config.redistribution_kernel.is_empty())
+        && area.config.area_type == AreaType::Normal
+    {
+        // This router originates AS-external LSAs: advertise the E
+        // (ASBR) bit so that peers install the external routes. The
+        // E-bit is forbidden in Router-LSAs flooded into stub areas.
+        flags.insert(LsaRouterFlags::E);
+    }
     if arenas.areas.is_abr(&arenas.interfaces) {
         flags.insert(LsaRouterFlags::B);
     }
@@ -825,7 +966,7 @@ fn lsa_orig_intra_area_prefix(
 
     // Router's attached stub links and looped-back interfaces.
     let mut prefixes = vec![];
-    for (iface, prefix) in area
+    for (iface, addr) in area
         .interfaces
         .iter(&arenas.interfaces)
         // Skip interfaces in the "Down" state.
@@ -856,7 +997,7 @@ fn lsa_orig_intra_area_prefix(
                 .system
                 .addr_list
                 .keys()
-                .map(move |addr| (iface, addr.apply_mask()))
+                .map(move |addr| (iface, *addr))
         })
         // Filter by address family.
         .filter(|(_, addr)| addr.address_family() == instance.state.af)
@@ -884,7 +1025,7 @@ fn lsa_orig_intra_area_prefix(
                 prefix_options.insert(PrefixOptions::N);
             }
             let plen = instance.state.af.max_prefixlen();
-            let prefix = IpNetwork::new(prefix.ip(), plen).unwrap();
+            let prefix = IpNetwork::new(addr.ip(), plen).unwrap();
             LsaIntraAreaPrefixEntry::new(prefix_options, prefix, 0)
         } else {
             // Otherwise, the list of global prefixes configured in RTX for the
@@ -894,10 +1035,11 @@ fn lsa_orig_intra_area_prefix(
             // output cost.
             LsaIntraAreaPrefixEntry::new(
                 PrefixOptions::empty(),
-                prefix,
+                addr.apply_mask(),
                 iface.config.cost,
             )
         };
+        let prefix = entry.value;
 
         // Add Prefix-SID Sub-TLV.
         if instance.config.sr_enabled
@@ -1303,4 +1445,27 @@ fn lsa_flush(
         lse_id,
         LsaFlushReason::PrematureAging,
     );
+}
+
+// ===== tests =====
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_lsa_id_allocation_skips_in_use_ids() {
+        let mut external: BTreeMap<IpNetwork, (Protocol, Ipv4Addr, u32)> =
+            BTreeMap::new();
+        let mut next = 1u32;
+        let first = next_external_lsa_id(&external, &mut next);
+        assert_eq!(first, Ipv4Addr::new(0, 0, 0, 1));
+        external
+            .insert("fd00::/64".parse().unwrap(), (Protocol::KERNEL, first, 0));
+        // A counter reset (process restart) must not hand an in-use
+        // ID to a different prefix.
+        let mut restarted = 1u32;
+        let second = next_external_lsa_id(&external, &mut restarted);
+        assert_eq!(second, Ipv4Addr::new(0, 0, 0, 2));
+    }
 }

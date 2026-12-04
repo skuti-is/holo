@@ -88,6 +88,12 @@ pub struct InstanceState<V: Version> {
     pub spf_schedule_time: Option<Instant>,
     // Routing table.
     pub rib: BTreeMap<V::IpNetwork, RouteNet<V>>,
+    // Self-originated AS-external LSAs: prefix -> (source protocol,
+    // LSA-ID), populated by route redistribution.
+    // prefix -> (source protocol, assigned LSA-ID, source distance).
+    pub external_lsas: BTreeMap<V::IpNetwork, (Protocol, Ipv4Addr, u32)>,
+    // Next LSA-ID to allocate for a self-originated AS-external LSA.
+    pub external_lsa_id_next: u32,
     // Statistics.
     pub orig_lsa_count: u32,
     pub rx_lsa_count: u32,
@@ -228,10 +234,29 @@ where
     fn start(&mut self, af: AddressFamily, router_id: Ipv4Addr) {
         Debug::<V>::InstanceStart.log();
 
-        let state = InstanceState::new(af, router_id, self.boot_count_get());
+        let boot_count = self.boot_count_increment();
+        let state = InstanceState::new(af, router_id, boot_count);
 
         // Store instance initial state.
         self.state = Some(state);
+
+        // Subscribe to the protocols being redistributed: the routing
+        // master replays the currently installed routes upon
+        // subscription, so subscribing here ensures no route is missed
+        // when the instance starts with routes already present in the
+        // default RIB.
+        let protocols: Vec<Protocol> =
+            self.config.redistribution.keys().copied().collect();
+        for protocol in protocols {
+            self.tx.ibus.route_redistribute_sub(protocol, Some(af));
+        }
+        for rib in self.config.redistribution_kernel.clone() {
+            self.tx.ibus.route_redistribute_rib_sub(
+                Protocol::KERNEL,
+                Some(af),
+                Some(rib),
+            );
+        }
 
         // Iterate over all configured areas.
         let (mut instance, arenas) = self.as_up().unwrap();
@@ -253,9 +278,6 @@ where
                 LsaOriginateEvent::AreaStart { area_id: area.id },
             );
         }
-
-        // Update boot count in non-volatile storage.
-        self.boot_count_update();
     }
 
     fn stop(&mut self, reason: InstanceInactiveReason) {
@@ -264,6 +286,25 @@ where
         }
 
         Debug::<V>::InstanceStop(reason).log();
+
+        // Drop redistribution subscriptions so holo-routing stops
+        // feeding a dead instance (mirrors the subscribe loop in
+        // start(); config deletion unsubscribes on its own).
+        let protocols: Vec<Protocol> =
+            self.config.redistribution.keys().copied().collect();
+        let ribs: Vec<String> =
+            self.config.redistribution_kernel.iter().cloned().collect();
+        let af = self.state.as_ref().unwrap().af;
+        for protocol in protocols {
+            self.tx.ibus.route_redistribute_unsub(protocol, Some(af));
+        }
+        for rib in ribs {
+            self.tx.ibus.route_redistribute_rib_unsub(
+                Protocol::KERNEL,
+                Some(af),
+                Some(rib),
+            );
+        }
 
         // Flush all self-originated LSAs.
         let (mut instance, arenas) = self.as_up().unwrap();
@@ -344,37 +385,21 @@ where
         self.config.router_id.or(self.system.router_id)
     }
 
-    // Retrieves the boot count of the instance from non-volatile memory.
-    fn boot_count_get(&self) -> u32 {
+    // Increments and stores the boot count for the instance in non-volatile
+    // memory. Returns the updated count.
+    fn boot_count_increment(&mut self) -> u32 {
         let mut boot_count = 0;
-
         if let Some(db) = &self.shared.db {
-            let db = db.lock().unwrap();
-
-            let key = format!("{}-{}-boot-count", V::PROTOCOL, self.name);
-            if let Some(value) = db.get::<u32>(&key) {
-                boot_count = value;
+            match holo_utils::db::boot_count_increment(
+                db,
+                V::PROTOCOL,
+                &self.name,
+            ) {
+                Ok(value) => boot_count = value as u32,
+                Err(error) => Error::<V>::BootCountNvmUpdate(error).log(),
             }
         }
-
         boot_count
-    }
-
-    // Stores the updated boot count of the instance in non-volatile memory.
-    fn boot_count_update(&mut self) {
-        if let Some(db) = &self.shared.db {
-            let mut db = db.lock().unwrap();
-            let mut boot_count = 0;
-
-            let key = format!("{}-{}-boot-count", V::PROTOCOL, self.name);
-            if let Some(value) = db.get::<u32>(&key) {
-                boot_count = value;
-            }
-            boot_count += 1;
-            if let Err(error) = db.set(&key, &boot_count) {
-                Error::<V>::BootCountNvmUpdate(error).log();
-            }
-        }
     }
 
     pub(crate) fn as_up(
@@ -552,6 +577,8 @@ where
         boot_count: u32,
     ) -> InstanceState<V> {
         InstanceState {
+            external_lsas: Default::default(),
+            external_lsa_id_next: 1,
             af,
             router_id,
             lsdb: Default::default(),
@@ -736,6 +763,14 @@ where
         // BFD peer state update event.
         IbusMsg::BfdStateUpd { sess_key, state } => {
             ibus::rx::process_bfd_state_update(instance, sess_key, state)?
+        }
+        // Route redistribute update notification.
+        IbusMsg::RouteRedistributeAdd(msg) => {
+            lsdb::redistribute_add(instance, msg);
+        }
+        // Route redistribute withdrawal notification.
+        IbusMsg::RouteRedistributeDel(msg) => {
+            lsdb::redistribute_del(instance, msg);
         }
         // Interface update notification.
         IbusMsg::InterfaceUpd(msg) => {
